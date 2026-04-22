@@ -5,6 +5,7 @@ __pycache__/
 *.pyo
 *.pyd
 .Python
+implementation_plan.md
 
 # Virtual environments
 .venv/
