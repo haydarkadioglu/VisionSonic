@@ -3,6 +3,7 @@ Main application window.
 """
 
 from __future__ import annotations
+import dataclasses
 import os
 import numpy as np
 from PySide6.QtCore    import Qt, QTimer
@@ -10,11 +11,11 @@ from PySide6.QtGui     import QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QSplitter,
     QTabWidget, QPushButton, QSlider, QLabel, QCheckBox,
-    QFileDialog, QFrame, QSpacerItem, QSizePolicy,
+    QFileDialog, QFrame, QSpacerItem, QSizePolicy, QComboBox,
 )
 
 from core.image_processor import ImageProcessor
-from core.synth_engine     import SynthEngine
+from core.synth_engine     import SynthEngine, SCALES
 from ui.visualizer         import VisualizerWidget
 from ui.catalog            import CatalogPanel
 
@@ -200,8 +201,10 @@ class MainWindow(QMainWindow):
         self._synth     = SynthEngine()
 
         # Scan state
-        self._scanning  = False
-        self._scan_norm = 0.0   # 0-1
+        self._scanning   = False
+        self._scan_norm  = 0.0        # 0-1
+        self._smooth_amps = np.zeros(64, dtype=np.float32)  # EMA buffer
+        self._smooth_alpha = 0.25     # 0=no change, 1=instant (raw)
 
         self._build_ui()
         self.setStyleSheet(_STYLE)
@@ -311,11 +314,73 @@ class MainWindow(QMainWindow):
         self._sld_max.valueChanged.connect(self._update_freq)
         layout.addWidget(self._sld_max)
 
+        # ── Smoothing ────────────────────────────────────────────────
+        layout.addWidget(_section_label("SMOOTHING"))
+        layout.addSpacing(6)
+        self._lbl_smooth = QLabel("25 %  (EMA α)")
+        self._lbl_smooth.setStyleSheet("color: #6b7280; font-size: 11px;")
+        layout.addWidget(self._lbl_smooth)
+        layout.addSpacing(6)
+        self._sld_smooth = _slider(1, 100, 25)
+        self._sld_smooth.valueChanged.connect(self._update_smooth)
+        layout.addWidget(self._sld_smooth)
+
         layout.addSpacing(20)
         layout.addWidget(_hline())
         layout.addSpacing(20)
 
-        # ── Options ──────────────────────────────────────────────────
+        # ── Melodic settings ─────────────────────────────────────────
+        layout.addWidget(_section_label("SCALE"))
+        layout.addSpacing(8)
+        self._cmb_scale = QComboBox()
+        self._cmb_scale.addItems(["Spectral Blend (natural)"])
+        self._cmb_scale.setCurrentIndex(0)
+        self._cmb_scale.setEnabled(False)   # cosmetic only — blend is always on
+        self._cmb_scale.setStyleSheet("""
+            QComboBox {
+                background: #1f2937;
+                color: #f3f4f6;
+                border: 1px solid #374151;
+                border-radius: 6px;
+                padding: 6px 10px;
+            }
+            QComboBox::drop-down { border: none; width: 0; }
+            QComboBox QAbstractItemView {
+                background: #1f2937;
+                color: #f3f4f6;
+                selection-background-color: #374151;
+                border: 1px solid #374151;
+            }
+        """)
+        self._cmb_scale.currentTextChanged.connect(self._update_scale)
+        layout.addWidget(self._cmb_scale)
+
+        layout.addSpacing(14)
+        layout.addWidget(_section_label("FREQ BANDS"))
+        layout.addSpacing(6)
+        self._lbl_voices = QLabel("16 bands")
+        self._lbl_voices.setStyleSheet("color: #6b7280; font-size: 11px;")
+        layout.addWidget(self._lbl_voices)
+        layout.addSpacing(6)
+        self._sld_voices = _slider(4, 32, 16)
+        self._sld_voices.valueChanged.connect(self._update_voices)
+        layout.addWidget(self._sld_voices)
+
+        layout.addSpacing(14)
+        layout.addWidget(_section_label("HARMONIC RICHNESS"))
+        layout.addSpacing(6)
+        self._lbl_harmonic = QLabel("35 %")
+        self._lbl_harmonic.setStyleSheet("color: #6b7280; font-size: 11px;")
+        layout.addWidget(self._lbl_harmonic)
+        layout.addSpacing(6)
+        self._sld_harmonic = _slider(0, 100, 35)
+        self._sld_harmonic.valueChanged.connect(self._update_harmonic)
+        layout.addWidget(self._sld_harmonic)
+
+        layout.addSpacing(20)
+        layout.addWidget(_hline())
+        layout.addSpacing(20)
+
         layout.addWidget(_section_label("OPTIONS"))
         layout.addSpacing(10)
         self._chk_color = QCheckBox("Color influence on timbre")
@@ -379,12 +444,19 @@ class MainWindow(QMainWindow):
         if not self._scanning:
             return
 
-        speed = self._sld_speed.value() / 2000.0  # normalised step per tick
+        speed = self._sld_speed.value() / 2000.0
         self._scan_norm = (self._scan_norm + speed) % 1.0
 
         sl = self._processor.get_slice(self._scan_norm)
-        self._synth.push_slice(sl)
-        self._visualizer.update_scan(self._scan_norm, sl.amplitudes)
+
+        # Exponential Moving Average smoothing on amplitudes
+        α = self._smooth_alpha
+        self._smooth_amps = α * sl.amplitudes + (1.0 - α) * self._smooth_amps
+
+        # Feed smoothed amplitudes to synth and visualizer
+        smooth_sl = dataclasses.replace(sl, amplitudes=self._smooth_amps.copy())
+        self._synth.push_slice(smooth_sl)
+        self._visualizer.update_scan(self._scan_norm, self._smooth_amps)
 
     def _update_speed(self, _: int) -> None:
         pass  # speed is read live in _scan_tick
@@ -397,6 +469,21 @@ class MainWindow(QMainWindow):
         top  = self._sld_max.value()
         self._lbl_freq.setText(f"{base} Hz — {top} Hz")
         self._synth.set_frequency_range(float(base), float(top))
+
+    def _update_scale(self, name: str) -> None:
+        self._synth.scale_name = name
+
+    def _update_voices(self, val: int) -> None:
+        self._synth.max_voices = val
+        self._lbl_voices.setText(f"{val} bands")
+
+    def _update_harmonic(self, val: int) -> None:
+        self._synth.harmonic_gain = val / 100.0
+        self._lbl_harmonic.setText(f"{val} %")
+
+    def _update_smooth(self, val: int) -> None:
+        self._smooth_alpha = val / 100.0
+        self._lbl_smooth.setText(f"{val} %  (EMA α)")
 
     def _update_color_influence(self, state: int) -> None:
         self._synth.color_influence = bool(state)

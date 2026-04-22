@@ -42,6 +42,7 @@ class _SearchWorker(QObject):
 
 class _ThumbWorker(QObject):
     one_ready = Signal(str, bytes)   # nasa_id, thumb bytes
+    done      = Signal()             # emitted after all thumbs are fetched
 
     def __init__(self, client: NasaClient, images: List[NasaImage]):
         super().__init__()
@@ -53,6 +54,7 @@ class _ThumbWorker(QObject):
             data = self._client.fetch_thumb_bytes(img.thumb_url)
             if data:
                 self.one_ready.emit(img.nasa_id, data)
+        self.done.emit()   # signal the thread it can quit
 
 
 class _DownloadWorker(QObject):
@@ -360,6 +362,7 @@ class CatalogPanel(QWidget):
 
         self._thumb_thread.started.connect(self._thumb_worker.run)
         self._thumb_worker.one_ready.connect(self._on_thumb_ready)
+        self._thumb_worker.done.connect(self._thumb_thread.quit)   # ← fix: quit the thread
         self._thumb_thread.finished.connect(self._on_thumb_thread_done)
         self._thumb_thread.start()
 
